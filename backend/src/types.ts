@@ -8,6 +8,7 @@ export interface Span {
   startTime: number;
   duration: number;
   statusCode: number;
+  httpStatusCode?: number;
   statusMessage?: string;
   attributes: Record<string, any>;
   events?: SpanEvent[];
@@ -102,6 +103,7 @@ export interface TraceQueryParams {
   serviceName?: string;
   operation?: string;
   statusCode?: number;
+  httpStatusCodes?: number[];
   traceId?: string;
   startTime?: number;
   endTime?: number;

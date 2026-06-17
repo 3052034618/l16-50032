@@ -1,12 +1,19 @@
 import { useState, useEffect } from 'react';
-import { Card, Table, Tag, Button, Input, Select, DatePicker, Space, Pagination, Badge, Tooltip } from 'antd';
+import { Card, Table, Tag, Button, Input, Select, DatePicker, Space, Pagination, Badge, Tooltip, Checkbox } from 'antd';
 import { SearchOutlined, ReloadOutlined, EyeOutlined } from '@ant-design/icons';
 import { useNavigate } from 'react-router-dom';
 import dayjs from 'dayjs';
-import { listTraces, getServices, getOperations } from '../api';
+import { listTraces, getServices, getOperations, getHttpStatusCodes } from '../api';
 import type { Trace } from '../types';
 
 const { RangePicker } = DatePicker;
+
+const getStatusCodeColor = (code: number) => {
+  if (code >= 500) return 'red';
+  if (code >= 400) return 'orange';
+  if (code >= 300) return 'blue';
+  return 'green';
+};
 
 function TraceList() {
   const navigate = useNavigate();
@@ -17,15 +24,18 @@ function TraceList() {
   const [pageSize, setPageSize] = useState(20);
   const [services, setServices] = useState<string[]>([]);
   const [operations, setOperations] = useState<string[]>([]);
+  const [httpStatusCodes, setHttpStatusCodes] = useState<number[]>([]);
 
   const [traceId, setTraceId] = useState('');
   const [serviceName, setServiceName] = useState<string>();
   const [operation, setOperation] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>();
+  const [selectedStatusCodes, setSelectedStatusCodes] = useState<number[]>([]);
   const [timeRange, setTimeRange] = useState<any>();
 
   useEffect(() => {
     fetchServices();
+    fetchStatusCodes();
   }, []);
 
   useEffect(() => {
@@ -46,6 +56,15 @@ function TraceList() {
       setServices(data);
     } catch (e) {
       console.error('Failed to fetch services:', e);
+    }
+  };
+
+  const fetchStatusCodes = async () => {
+    try {
+      const data = await getHttpStatusCodes();
+      setHttpStatusCodes(data);
+    } catch (e) {
+      console.error('Failed to fetch http status codes:', e);
     }
   };
 
@@ -70,6 +89,9 @@ function TraceList() {
       if (operation) params.operation = operation;
       if (statusFilter === 'error') params.hasError = true;
       if (statusFilter === 'success') params.hasError = false;
+      if (selectedStatusCodes && selectedStatusCodes.length > 0) {
+        params.httpStatusCodes = selectedStatusCodes;
+      }
       if (timeRange && timeRange.length === 2) {
         params.startTime = timeRange[0].unix();
         params.endTime = timeRange[1].unix();
@@ -94,15 +116,16 @@ function TraceList() {
     setServiceName(undefined);
     setOperation('');
     setStatusFilter(undefined);
+    setSelectedStatusCodes([]);
     setTimeRange(undefined);
     setPage(1);
     setTimeout(fetchTraces, 0);
   };
 
-  const formatDuration = (seconds: number) => {
-    if (seconds < 0.001) return `${(seconds * 1000000).toFixed(0)}μs`;
-    if (seconds < 1) return `${(seconds * 1000).toFixed(2)}ms`;
-    return `${seconds.toFixed(2)}s`;
+  const formatDuration = (ms: number) => {
+    if (ms < 1) return `${(ms * 1000).toFixed(0)}μs`;
+    if (ms < 1000) return `${ms.toFixed(2)}ms`;
+    return `${(ms / 1000).toFixed(2)}s`;
   };
 
   const columns = [
@@ -134,15 +157,26 @@ function TraceList() {
     },
     {
       title: '状态',
-      dataIndex: 'hasError',
-      key: 'hasError',
-      width: 80,
-      render: (hasError: boolean) =>
-        hasError ? (
-          <Badge status="error" text="异常" />
-        ) : (
-          <Badge status="success" text="正常" />
-        ),
+      key: 'status',
+      width: 140,
+      render: (_: any, record: Trace) => {
+        const rootSpan = record.spans.find(s => !s.parentSpanId) || record.spans[0];
+        const statusCode = rootSpan?.httpStatusCode;
+        return (
+          <Space size={8}>
+            {record.hasError ? (
+              <Badge status="error" text="异常" />
+            ) : (
+              <Badge status="success" text="正常" />
+            )}
+            {statusCode !== undefined && (
+              <Tag color={getStatusCodeColor(statusCode)} style={{ margin: 0 }}>
+                {statusCode}
+              </Tag>
+            )}
+          </Space>
+        );
+      },
     },
     {
       title: '服务数',
@@ -162,7 +196,7 @@ function TraceList() {
       key: 'duration',
       width: 100,
       render: (duration: number) => (
-        <Tag color={duration > 1 ? 'red' : duration > 0.5 ? 'orange' : 'green'}>
+        <Tag color={duration > 1000 ? 'red' : duration > 500 ? 'orange' : 'green'}>
           {formatDuration(duration)}
         </Tag>
       ),
@@ -233,9 +267,9 @@ function TraceList() {
             />
           </div>
           <div>
-            <div style={{ marginBottom: 4, fontSize: 12, color: '#666' }}>状态</div>
+            <div style={{ marginBottom: 4, fontSize: 12, color: '#666' }}>正常/异常</div>
             <Select
-              placeholder="状态码"
+              placeholder="全部"
               value={statusFilter}
               onChange={setStatusFilter}
               allowClear
@@ -244,6 +278,31 @@ function TraceList() {
               <Select.Option value="success">正常</Select.Option>
               <Select.Option value="error">异常</Select.Option>
             </Select>
+          </div>
+          <div>
+            <div style={{ marginBottom: 4, fontSize: 12, color: '#666' }}>HTTP 状态码</div>
+            <Select
+              mode="multiple"
+              placeholder="选择状态码"
+              value={selectedStatusCodes}
+              onChange={setSelectedStatusCodes}
+              allowClear
+              style={{ minWidth: 260, maxWidth: 420 }}
+              maxTagCount="responsive"
+              options={httpStatusCodes
+                .sort((a, b) => a - b)
+                .map(code => ({
+                  label: (
+                    <Space size={6}>
+                      <Tag color={getStatusCodeColor(code)} style={{ margin: 0 }}>{code}</Tag>
+                      <span style={{ fontSize: 12, color: '#999' }}>
+                        {code >= 500 ? '服务端错误' : code >= 400 ? '客户端错误' : code >= 300 ? '重定向' : '成功'}
+                      </span>
+                    </Space>
+                  ),
+                  value: code,
+                }))}
+            />
           </div>
           <div>
             <div style={{ marginBottom: 4, fontSize: 12, color: '#666' }}>时间范围</div>

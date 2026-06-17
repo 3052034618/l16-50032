@@ -48,6 +48,8 @@ function AlertRules() {
   const [form] = Form.useForm();
   const [services, setServices] = useState<string[]>([]);
   const [activeTab, setActiveTab] = useState('rules');
+  const [formAlertType, setFormAlertType] = useState<string>('error_rate');
+  const [formNotifType, setFormNotifType] = useState<string>('console');
 
   useEffect(() => {
     fetchRules();
@@ -102,6 +104,8 @@ function AlertRules() {
       notificationType: 'console',
       notificationTarget: 'console',
     });
+    setFormAlertType('error_rate');
+    setFormNotifType('console');
     setModalVisible(true);
   };
 
@@ -118,6 +122,8 @@ function AlertRules() {
       notificationType: rule.notificationType,
       notificationTarget: rule.notificationTarget,
     });
+    setFormAlertType(rule.type);
+    setFormNotifType(rule.notificationType);
     setModalVisible(true);
   };
 
@@ -381,7 +387,7 @@ function AlertRules() {
             label="告警类型"
             rules={[{ required: true, message: '请选择告警类型' }]}
           >
-            <Select>
+            <Select onChange={(v) => setFormAlertType(v)}>
               <Option value="error_rate">异常率告警</Option>
               <Option value="latency">延迟告警</Option>
             </Select>
@@ -402,15 +408,15 @@ function AlertRules() {
           <Space style={{ width: '100%' }}>
             <Form.Item
               name="threshold"
-              label="阈值"
+              label={`阈值${formAlertType === 'latency' ? '（毫秒ms）' : '（%）'}`}
               rules={[{ required: true, message: '请输入阈值' }]}
               style={{ flex: 1 }}
             >
               <InputNumber
                 style={{ width: '100%' }}
                 min={0}
-                step={0.1}
-                placeholder="阈值"
+                step={formAlertType === 'latency' ? 10 : 0.1}
+                placeholder={formAlertType === 'latency' ? '例如：500（表示500毫秒）' : '例如：5（表示5%）'}
               />
             </Form.Item>
             <Form.Item
@@ -423,7 +429,7 @@ function AlertRules() {
                 style={{ width: '100%' }}
                 min={10}
                 step={10}
-                placeholder="持续时间"
+                placeholder="例如：300（持续5分钟）"
               />
             </Form.Item>
           </Space>
@@ -433,7 +439,7 @@ function AlertRules() {
             label="通知方式"
             rules={[{ required: true, message: '请选择通知方式' }]}
           >
-            <Select>
+            <Select onChange={(v) => setFormNotifType(v)}>
               <Option value="console">控制台</Option>
               <Option value="email">邮件</Option>
               <Option value="webhook">Webhook</Option>
@@ -442,10 +448,20 @@ function AlertRules() {
 
           <Form.Item
             name="notificationTarget"
-            label="通知目标"
+            label={
+              formNotifType === 'email' ? '通知目标（收件人邮箱）' :
+              formNotifType === 'webhook' ? '通知目标（Webhook URL）' :
+              '通知目标'
+            }
             rules={[{ required: true, message: '请输入通知目标' }]}
           >
-            <Input placeholder="邮箱地址或Webhook URL" />
+            <Input
+              placeholder={
+                formNotifType === 'email' ? '多个邮箱用逗号分隔，例如：a@example.com,b@example.com' :
+                formNotifType === 'webhook' ? '例如：https://example.com/webhook/alert' :
+                'console'
+              }
+            />
           </Form.Item>
 
           <Form.Item name="enabled" label="启用" valuePropName="checked">

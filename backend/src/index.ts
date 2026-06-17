@@ -1,7 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import cron from 'node-cron';
-import { initDatabase, getTraceById, queryTraces, getTopologyData, getLatencyTrend, getServices, getOperations, getAlertRules, createAlertRule, updateAlertRule, deleteAlertRule, getAlertEvents, cleanupOldData } from './database';
+import { initDatabase, getTraceById, queryTraces, getTopologyData, getLatencyTrend, getServices, getOperations, getHttpStatusCodes, getAlertRules, createAlertRule, updateAlertRule, deleteAlertRule, getAlertEvents, cleanupOldData } from './database';
 import { processOTelData, processSimpleSpans } from './otelProcessor';
 import { startAlertEngine } from './alertEngine';
 import { TraceQueryParams } from './types';
@@ -56,11 +56,20 @@ app.get('/api/traces/:traceId', (req, res) => {
 
 app.get('/api/traces', (req, res) => {
   try {
+    const httpStatusCodesRaw = req.query.httpStatusCodes;
+    let httpStatusCodes: number[] | undefined;
+    if (typeof httpStatusCodesRaw === 'string') {
+      httpStatusCodes = httpStatusCodesRaw.split(',').map(s => parseInt(s.trim(), 10)).filter(n => !isNaN(n));
+    } else if (Array.isArray(httpStatusCodesRaw)) {
+      httpStatusCodes = (httpStatusCodesRaw as string[]).map(s => parseInt(s, 10)).filter(n => !isNaN(n));
+    }
+
     const params: TraceQueryParams = {
       traceId: req.query.traceId as string,
       serviceName: req.query.serviceName as string,
       operation: req.query.operation as string,
       statusCode: req.query.statusCode ? parseInt(req.query.statusCode as string, 10) : undefined,
+      httpStatusCodes,
       startTime: req.query.startTime ? parseInt(req.query.startTime as string, 10) : undefined,
       endTime: req.query.endTime ? parseInt(req.query.endTime as string, 10) : undefined,
       limit: req.query.limit ? parseInt(req.query.limit as string, 10) : undefined,
@@ -122,6 +131,16 @@ app.get('/api/operations', (req, res) => {
   } catch (err) {
     console.error('Error getting operations:', err);
     res.status(500).json({ error: 'Failed to get operations' });
+  }
+});
+
+app.get('/api/http-status-codes', (req, res) => {
+  try {
+    const codes = getHttpStatusCodes();
+    res.json(codes);
+  } catch (err) {
+    console.error('Error getting http status codes:', err);
+    res.status(500).json({ error: 'Failed to get status codes' });
   }
 });
 
@@ -197,70 +216,91 @@ app.post('/api/admin/cleanup', (req, res) => {
 function generateSampleData() {
   const services = ['api-gateway', 'user-service', 'order-service', 'payment-service', 'inventory-service', 'notification-service'];
   const operations = ['GET /api/users', 'POST /api/orders', 'GET /api/orders/:id', 'POST /api/payments', 'GET /api/inventory', 'POST /api/notifications'];
+  const httpStatusPool = [200, 200, 200, 200, 200, 200, 201, 204, 301, 400, 401, 403, 404, 500, 502, 503];
   const now = Math.floor(Date.now() / 1000);
   const spans: any[] = [];
 
-  for (let i = 0; i < 50; i++) {
+  for (let i = 0; i < 60; i++) {
     const traceId = `trace-${Date.now()}-${i}`.padEnd(32, '0').substring(0, 32);
     const traceStart = now - Math.floor(Math.random() * 3600 * 24);
-    const hasError = Math.random() < 0.15;
+
+    const rootHttpStatus = httpStatusPool[Math.floor(Math.random() * httpStatusPool.length)];
+    const isSlow = Math.random() < 0.2;
+    const hasError = rootHttpStatus >= 400;
+    const rootDuration = isSlow
+      ? 0.6 + Math.random() * 2.5
+      : 0.05 + Math.random() * 0.4;
 
     const rootSpan = {
       traceId,
       spanId: `span-${i}-root`.padEnd(16, '0').substring(0, 16),
       parentSpanId: undefined,
-      name: operations[0],
-      serviceName: services[0],
+      name: operations[i % operations.length],
+      serviceName: services[i % services.length],
       kind: 'server',
       startTime: traceStart,
-      duration: 0.5 + Math.random() * 2,
-      statusCode: hasError ? 2 : 0,
-      statusMessage: hasError ? 'Internal Server Error' : undefined,
-      attributes: { 'http.method': 'GET', 'http.url': '/api/users', 'http.status_code': hasError ? 500 : 200 },
+      duration: rootDuration,
+      httpStatusCode: rootHttpStatus,
+      statusCode: rootHttpStatus >= 400 ? 2 : 0,
+      statusMessage: rootHttpStatus >= 400 ? `HTTP ${rootHttpStatus}` : undefined,
+      attributes: {
+        'http.method': operations[i % operations.length].split(' ')[0],
+        'http.url': operations[i % operations.length].split(' ')[1],
+        'http.status_code': rootHttpStatus,
+      },
     };
     spans.push(rootSpan);
 
     let parentSpanId = rootSpan.spanId;
-    let currentTime = traceStart + 0.05;
+    let currentTime = traceStart + 0.02;
 
-    for (let j = 1; j < 3 + Math.floor(Math.random() * 3); j++) {
-      const childHasError = hasError && j === 2;
-      const childDuration = 0.1 + Math.random() * 1;
+    for (let j = 1; j < 2 + Math.floor(Math.random() * 3); j++) {
+      const childHttpStatus = httpStatusPool[Math.floor(Math.random() * httpStatusPool.length)];
+      const childSlow = Math.random() < 0.15;
+      const childDuration = childSlow
+        ? 0.55 + Math.random() * 2
+        : 0.03 + Math.random() * 0.3;
+      const childHasError = childHttpStatus >= 400;
+
       const childSpan = {
         traceId,
         spanId: `span-${i}-${j}`.padEnd(16, '0').substring(0, 16),
         parentSpanId,
-        name: operations[j % operations.length],
-        serviceName: services[j % services.length],
-        kind: 'client',
+        name: operations[(i + j) % operations.length],
+        serviceName: services[(i + j) % services.length],
+        kind: j % 2 === 0 ? 'client' : 'server',
         startTime: currentTime,
         duration: childDuration,
+        httpStatusCode: childHttpStatus,
         statusCode: childHasError ? 2 : 0,
-        statusMessage: childHasError ? 'Database connection timeout' : undefined,
+        statusMessage: childHasError ? `HTTP ${childHttpStatus}` : undefined,
         attributes: {
-          'http.method': 'POST',
-          'http.url': operations[j % operations.length].split(' ')[1],
-          'db.system': 'mysql',
-          'http.status_code': childHasError ? 500 : 200,
+          'http.method': operations[(i + j) % operations.length].split(' ')[0],
+          'http.url': operations[(i + j) % operations.length].split(' ')[1],
+          'db.system': j % 2 === 0 ? 'mysql' : undefined,
+          'http.status_code': childHttpStatus,
         },
-        events: childHasError ? [
+        events: childHttpStatus === 500 ? [
           {
             name: 'exception',
             timestamp: currentTime + childDuration * 0.5,
-            attributes: { 'exception.type': 'TimeoutError', 'exception.message': 'Database connection timeout after 30s' },
+            attributes: {
+              'exception.type': j % 2 === 0 ? 'DatabaseError' : 'UpstreamServiceError',
+              'exception.message': childHttpStatus === 500 ? 'Internal Server Error' : 'Service Unavailable',
+            },
           },
         ] : undefined,
       };
       spans.push(childSpan);
       parentSpanId = childSpan.spanId;
-      currentTime += childDuration + 0.02;
+      currentTime += childDuration + 0.01;
     }
 
-    rootSpan.duration = currentTime - traceStart + 0.05;
+    rootSpan.duration = currentTime - traceStart + 0.03;
   }
 
   processSimpleSpans(spans);
-  console.log(`[SampleData] Generated ${spans.length} sample spans`);
+  console.log(`[SampleData] Generated ${spans.length} sample spans with varied HTTP statuses and latencies`);
 }
 
 initDatabase();

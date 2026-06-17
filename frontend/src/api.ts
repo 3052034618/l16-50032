@@ -20,7 +20,16 @@ export async function getTrace(traceId: string): Promise<Trace> {
 }
 
 export async function listTraces(params: TraceQueryParams): Promise<TraceListResponse> {
-  const response = await api.get('/traces', { params });
+  const reqParams: any = { ...params };
+  if (params.httpStatusCodes && params.httpStatusCodes.length > 0) {
+    reqParams.httpStatusCodes = params.httpStatusCodes.join(',');
+  }
+  const response = await api.get('/traces', { params: reqParams });
+  return response.data;
+}
+
+export async function getHttpStatusCodes(): Promise<number[]> {
+  const response = await api.get('/http-status-codes');
   return response.data;
 }
 

@@ -85,10 +85,17 @@ function TraceDetail() {
     return { rows, minTime, maxTime };
   }, [trace, spanTree]);
 
-  const formatDuration = (seconds: number) => {
-    if (seconds < 0.001) return `${(seconds * 1000000).toFixed(0)}μs`;
-    if (seconds < 1) return `${(seconds * 1000).toFixed(2)}ms`;
-    return `${seconds.toFixed(2)}s`;
+  const formatDuration = (ms: number) => {
+    if (ms < 1) return `${(ms * 1000).toFixed(0)}μs`;
+    if (ms < 1000) return `${ms.toFixed(2)}ms`;
+    return `${(ms / 1000).toFixed(2)}s`;
+  };
+
+  const getStatusCodeColor = (code: number) => {
+    if (code >= 500) return 'red';
+    if (code >= 400) return 'orange';
+    if (code >= 300) return 'blue';
+    return 'green';
   };
 
   const copyToClipboard = (text: string) => {
@@ -202,7 +209,12 @@ function TraceDetail() {
               )}
               <span style={{ fontSize: 12, color: '#666' }}>{node.serviceName}</span>
               <span>{node.name}</span>
-              <Tag color={node.duration > 1 ? 'red' : node.duration > 0.5 ? 'orange' : 'green'} style={{ marginLeft: 'auto' }}>
+              {node.httpStatusCode !== undefined && (
+                <Tag color={getStatusCodeColor(node.httpStatusCode)} style={{ margin: 0 }}>
+                  {node.httpStatusCode}
+                </Tag>
+              )}
+              <Tag color={node.duration > 1000 ? 'red' : node.duration > 500 ? 'orange' : 'green'} style={{ marginLeft: 'auto' }}>
                 {formatDuration(node.duration)}
               </Tag>
             </Space>
@@ -238,6 +250,11 @@ function TraceDetail() {
             <Tag color={isError ? 'red' : 'green'}>
               {isError ? '异常' : '正常'}
             </Tag>
+            {selectedSpan.httpStatusCode !== undefined && (
+              <Tag color={getStatusCodeColor(selectedSpan.httpStatusCode)}>
+                HTTP {selectedSpan.httpStatusCode}
+              </Tag>
+            )}
             <Tag color="blue">{selectedSpan.kind}</Tag>
           </Space>
         </div>
@@ -287,6 +304,13 @@ function TraceDetail() {
           </Descriptions.Item>
           <Descriptions.Item label="服务">{selectedSpan.serviceName}</Descriptions.Item>
           <Descriptions.Item label="操作">{selectedSpan.name}</Descriptions.Item>
+          {selectedSpan.httpStatusCode !== undefined && (
+            <Descriptions.Item label="HTTP 状态码">
+              <Tag color={getStatusCodeColor(selectedSpan.httpStatusCode)}>
+                {selectedSpan.httpStatusCode}
+              </Tag>
+            </Descriptions.Item>
+          )}
           <Descriptions.Item label="开始时间">
             {dayjs.unix(selectedSpan.startTime).format('YYYY-MM-DD HH:mm:ss.SSS')}
           </Descriptions.Item>

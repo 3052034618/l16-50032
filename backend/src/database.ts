@@ -3,11 +3,11 @@ import path from 'path';
 import { Span, Trace, AlertRule, AlertEvent, TraceQueryParams, TopologyData, LatencyPoint, ServiceNode, ServiceEdge } from './types';
 
 const DATA_DIR = path.join(__dirname, '..', 'data');
-const SPANS_FILE = path.join(DATA_DIR, 'spans.json');
+const SPANS_PREFIX = 'spans-';
 const ALERTS_FILE = path.join(DATA_DIR, 'alerts.json');
 const RETENTION_DAYS = 7;
 
-let spans: Span[] = [];
+const spansByPartition = new Map<string, Span[]>();
 let alertRules: AlertRule[] = [];
 let alertEvents: AlertEvent[] = [];
 
@@ -17,34 +17,88 @@ function ensureDataDir() {
   }
 }
 
+function getPartitionKey(unixSeconds: number): string {
+  const d = new Date(unixSeconds * 1000);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function getPartitionFile(partitionKey: string): string {
+  return path.join(DATA_DIR, `${SPANS_PREFIX}${partitionKey}.json`);
+}
+
+function listPartitionFiles(): string[] {
+  if (!fs.existsSync(DATA_DIR)) return [];
+  return fs.readdirSync(DATA_DIR)
+    .filter(f => f.startsWith(SPANS_PREFIX) && f.endsWith('.json'))
+    .sort();
+}
+
+function parsePartitionKey(filename: string): string {
+  return filename.substring(SPANS_PREFIX.length, filename.length - 5);
+}
+
+function isPartitionExpired(partitionKey: string, retentionDays: number): boolean {
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - retentionDays);
+  const cutoffKey = getPartitionKey(Math.floor(cutoff.getTime() / 1000));
+  return partitionKey < cutoffKey;
+}
+
+function getAllSpans(): Span[] {
+  const all: Span[] = [];
+  for (const list of spansByPartition.values()) {
+    all.push(...list);
+  }
+  return all;
+}
+
 export function initDatabase() {
   ensureDataDir();
-  loadSpans();
+  loadAllPartitions();
   loadAlerts();
-  setInterval(saveSpans, 30000);
+  setInterval(saveDirtyPartitions, 30000);
   setInterval(saveAlerts, 10000);
 }
 
-function loadSpans() {
-  try {
-    if (fs.existsSync(SPANS_FILE)) {
-      const data = fs.readFileSync(SPANS_FILE, 'utf-8');
-      spans = JSON.parse(data);
-      console.log(`[Database] Loaded ${spans.length} spans from disk`);
+const dirtyPartitions = new Set<string>();
+
+function loadAllPartitions() {
+  const files = listPartitionFiles();
+  let totalLoaded = 0;
+  for (const file of files) {
+    const key = parsePartitionKey(file);
+    if (isPartitionExpired(key, RETENTION_DAYS)) {
+      try {
+        fs.unlinkSync(path.join(DATA_DIR, file));
+        console.log(`[Database] Deleted expired partition: ${key}`);
+      } catch (e) {}
+      continue;
     }
-  } catch (e) {
-    console.error('[Database] Failed to load spans:', e);
-    spans = [];
+    try {
+      const content = fs.readFileSync(path.join(DATA_DIR, file), 'utf-8');
+      const list: Span[] = JSON.parse(content);
+      spansByPartition.set(key, list);
+      totalLoaded += list.length;
+    } catch (e) {
+      console.error(`[Database] Failed to load partition ${key}:`, e);
+      spansByPartition.set(key, []);
+    }
   }
+  console.log(`[Database] Loaded ${totalLoaded} spans from ${spansByPartition.size} partitions`);
 }
 
-function saveSpans() {
-  try {
-    ensureDataDir();
-    fs.writeFileSync(SPANS_FILE, JSON.stringify(spans));
-  } catch (e) {
-    console.error('[Database] Failed to save spans:', e);
+function saveDirtyPartitions() {
+  for (const key of dirtyPartitions) {
+    const list = spansByPartition.get(key);
+    if (!list) continue;
+    try {
+      ensureDataDir();
+      fs.writeFileSync(getPartitionFile(key), JSON.stringify(list));
+    } catch (e) {
+      console.error(`[Database] Failed to save partition ${key}:`, e);
+    }
   }
+  dirtyPartitions.clear();
 }
 
 function loadAlerts() {
@@ -72,33 +126,51 @@ function saveAlerts() {
   }
 }
 
+function addSpanToPartition(span: Span) {
+  const key = getPartitionKey(span.startTime);
+  if (!spansByPartition.has(key)) {
+    spansByPartition.set(key, []);
+  }
+  spansByPartition.get(key)!.push(span);
+  dirtyPartitions.add(key);
+}
+
 export function insertSpan(span: Span): void {
-  const idx = spans.findIndex(s => s.traceId === span.traceId && s.spanId === span.spanId);
+  const all = getAllSpans();
+  const idx = all.findIndex(s => s.traceId === span.traceId && s.spanId === span.spanId);
   if (idx >= 0) {
-    spans[idx] = span;
+    all[idx] = span;
   } else {
-    spans.push(span);
+    addSpanToPartition(span);
   }
 }
 
 export function insertSpans(spanList: Span[]): void {
-  const keySet = new Set(spans.map(s => `${s.traceId}:${s.spanId}`));
+  const all = getAllSpans();
+  const existingKeys = new Set(all.map(s => `${s.traceId}:${s.spanId}`));
   for (const span of spanList) {
     const key = `${span.traceId}:${span.spanId}`;
-    if (keySet.has(key)) {
-      const idx = spans.findIndex(s => s.traceId === span.traceId && s.spanId === span.spanId);
-      if (idx >= 0) spans[idx] = span;
+    if (existingKeys.has(key)) {
+      const idx = all.findIndex(s => s.traceId === span.traceId && s.spanId === span.spanId);
+      if (idx >= 0) {
+        all[idx] = span;
+        const partKey = getPartitionKey(span.startTime);
+        dirtyPartitions.add(partKey);
+      }
     } else {
-      spans.push(span);
-      keySet.add(key);
+      addSpanToPartition(span);
+      existingKeys.add(key);
     }
   }
 }
 
 export function getTraceById(traceId: string): Trace | null {
-  const traceSpans = spans.filter(s => s.traceId === traceId).sort((a, b) => a.startTime - b.startTime);
+  const traceSpans = getAllSpans()
+    .filter(s => s.traceId === traceId)
+    .sort((a, b) => a.startTime - b.startTime);
   if (traceSpans.length === 0) return null;
 
+  const spansMs = traceSpans.map(s => ({ ...s, duration: s.duration * 1000 }));
   const startTimes = traceSpans.map(s => s.startTime);
   const endTimes = traceSpans.map(s => s.startTime + s.duration);
   const services = new Set(traceSpans.map(s => s.serviceName));
@@ -107,10 +179,10 @@ export function getTraceById(traceId: string): Trace | null {
 
   return {
     traceId,
-    spans: traceSpans,
+    spans: spansMs,
     startTime: Math.min(...startTimes),
     endTime: Math.max(...endTimes),
-    duration: Math.max(...endTimes) - Math.min(...startTimes),
+    duration: (Math.max(...endTimes) - Math.min(...startTimes)) * 1000,
     serviceCount: services.size,
     spanCount: traceSpans.length,
     hasError,
@@ -120,17 +192,21 @@ export function getTraceById(traceId: string): Trace | null {
 }
 
 export function queryTraces(params: TraceQueryParams): { traces: Trace[]; total: number } {
+  const all = getAllSpans();
   const traceMap = new Map<string, Span[]>();
 
-  for (const span of spans) {
+  for (const span of all) {
     if (params.traceId && span.traceId !== params.traceId) continue;
     if (params.serviceName && span.serviceName !== params.serviceName) continue;
     if (params.operation && !span.name.includes(params.operation)) continue;
     if (params.statusCode !== undefined && span.statusCode !== params.statusCode) continue;
+    if (params.httpStatusCodes && params.httpStatusCodes.length > 0) {
+      if (!span.httpStatusCode || !params.httpStatusCodes.includes(span.httpStatusCode)) continue;
+    }
     if (params.startTime && span.startTime < params.startTime) continue;
     if (params.endTime && span.startTime > params.endTime) continue;
-    if (params.minDuration && span.duration < params.minDuration) continue;
-    if (params.maxDuration && span.duration > params.maxDuration) continue;
+    if (params.minDuration && span.duration * 1000 < params.minDuration) continue;
+    if (params.maxDuration && span.duration * 1000 > params.maxDuration) continue;
 
     if (!traceMap.has(span.traceId)) {
       traceMap.set(span.traceId, []);
@@ -159,7 +235,8 @@ export function queryTraces(params: TraceQueryParams): { traces: Trace[]; total:
   const pagedIds = traceIds.slice(offset, offset + limit);
 
   const traces: Trace[] = pagedIds.map(id => {
-    const traceSpans = traceMap.get(id)!;
+    const traceSpans = traceMap.get(id)!.sort((a, b) => a.startTime - b.startTime);
+    const spansMs = traceSpans.map(s => ({ ...s, duration: s.duration * 1000 }));
     const startTimes = traceSpans.map(s => s.startTime);
     const endTimes = traceSpans.map(s => s.startTime + s.duration);
     const services = new Set(traceSpans.map(s => s.serviceName));
@@ -168,10 +245,10 @@ export function queryTraces(params: TraceQueryParams): { traces: Trace[]; total:
 
     return {
       traceId: id,
-      spans: traceSpans.sort((a, b) => a.startTime - b.startTime),
+      spans: spansMs,
       startTime: Math.min(...startTimes),
       endTime: Math.max(...endTimes),
-      duration: Math.max(...endTimes) - Math.min(...startTimes),
+      duration: (Math.max(...endTimes) - Math.min(...startTimes)) * 1000,
       serviceCount: services.size,
       spanCount: traceSpans.length,
       hasError,
@@ -184,26 +261,27 @@ export function queryTraces(params: TraceQueryParams): { traces: Trace[]; total:
 }
 
 export function getTopologyData(startTime?: number, endTime?: number): TopologyData {
-  const filtered = spans.filter(s => {
+  const filtered = getAllSpans().filter(s => {
     if (startTime && s.startTime < startTime) return false;
     if (endTime && s.startTime > endTime) return false;
     return true;
   });
 
-  const serviceStats = new Map<string, { callCount: number; errorCount: number; totalLatency: number; latencies: number[] }>();
+  const serviceStats = new Map<string, { callCount: number; errorCount: number; totalLatencyMs: number; latenciesMs: number[] }>();
 
   for (const span of filtered) {
     if (!serviceStats.has(span.serviceName)) {
-      serviceStats.set(span.serviceName, { callCount: 0, errorCount: 0, totalLatency: 0, latencies: [] });
+      serviceStats.set(span.serviceName, { callCount: 0, errorCount: 0, totalLatencyMs: 0, latenciesMs: [] });
     }
     const stats = serviceStats.get(span.serviceName)!;
+    const durMs = span.duration * 1000;
     stats.callCount++;
     if (span.statusCode === 2) stats.errorCount++;
-    stats.totalLatency += span.duration;
-    stats.latencies.push(span.duration);
+    stats.totalLatencyMs += durMs;
+    stats.latenciesMs.push(durMs);
   }
 
-  const parentChild = new Map<string, { callCount: number; errorCount: number; totalLatency: number }>();
+  const parentChild = new Map<string, { callCount: number; errorCount: number; totalLatencyMs: number }>();
   const spanMap = new Map<string, Span>();
   for (const span of filtered) {
     spanMap.set(`${span.traceId}:${span.spanId}`, span);
@@ -217,23 +295,23 @@ export function getTopologyData(startTime?: number, endTime?: number): TopologyD
 
     const key = `${parent.serviceName}->${span.serviceName}`;
     if (!parentChild.has(key)) {
-      parentChild.set(key, { callCount: 0, errorCount: 0, totalLatency: 0 });
+      parentChild.set(key, { callCount: 0, errorCount: 0, totalLatencyMs: 0 });
     }
     const stats = parentChild.get(key)!;
     stats.callCount++;
     if (span.statusCode === 2) stats.errorCount++;
-    stats.totalLatency += span.duration;
+    stats.totalLatencyMs += span.duration * 1000;
   }
 
   const nodes: ServiceNode[] = [];
   for (const [name, stats] of serviceStats) {
-    const sorted = stats.latencies.sort((a, b) => a - b);
+    const sorted = stats.latenciesMs.sort((a, b) => a - b);
     const p99Index = Math.floor(sorted.length * 0.99);
     nodes.push({
       name,
       callCount: stats.callCount,
       errorCount: stats.errorCount,
-      avgLatency: stats.callCount > 0 ? stats.totalLatency / stats.callCount : 0,
+      avgLatency: stats.callCount > 0 ? stats.totalLatencyMs / stats.callCount : 0,
       p99Latency: sorted[p99Index] || 0,
     });
   }
@@ -246,7 +324,7 @@ export function getTopologyData(startTime?: number, endTime?: number): TopologyD
       to,
       callCount: stats.callCount,
       errorCount: stats.errorCount,
-      avgLatency: stats.callCount > 0 ? stats.totalLatency / stats.callCount : 0,
+      avgLatency: stats.callCount > 0 ? stats.totalLatencyMs / stats.callCount : 0,
     });
   }
 
@@ -260,7 +338,7 @@ export function getLatencyTrend(
   endTime?: number,
   intervalSeconds: number = 300
 ): LatencyPoint[] {
-  const filtered = spans.filter(s => {
+  const filtered = getAllSpans().filter(s => {
     if (serviceName && s.serviceName !== serviceName) return false;
     if (operation && !s.name.includes(operation)) return false;
     if (startTime && s.startTime < startTime) return false;
@@ -274,7 +352,7 @@ export function getLatencyTrend(
     if (!buckets.has(bucket)) {
       buckets.set(bucket, []);
     }
-    buckets.get(bucket)!.push(span.duration);
+    buckets.get(bucket)!.push(span.duration * 1000);
   }
 
   const result: LatencyPoint[] = [];
@@ -298,17 +376,27 @@ export function getLatencyTrend(
 }
 
 export function getServices(): string[] {
-  const set = new Set(spans.map(s => s.serviceName));
+  const set = new Set(getAllSpans().map(s => s.serviceName));
   return Array.from(set).sort();
 }
 
 export function getOperations(serviceName?: string): string[] {
   const set = new Set<string>();
-  for (const span of spans) {
+  for (const span of getAllSpans()) {
     if (serviceName && span.serviceName !== serviceName) continue;
     set.add(span.name);
   }
   return Array.from(set).sort();
+}
+
+export function getHttpStatusCodes(): number[] {
+  const set = new Set<number>();
+  for (const span of getAllSpans()) {
+    if (typeof span.httpStatusCode === 'number') {
+      set.add(span.httpStatusCode);
+    }
+  }
+  return Array.from(set).sort((a, b) => a - b);
 }
 
 export function getAlertRules(): AlertRule[] {
@@ -370,10 +458,23 @@ export function updateAlertEventStatus(id: string, status: 'firing' | 'resolved'
 }
 
 export function cleanupOldData(retentionDays: number = RETENTION_DAYS): number {
-  const cutoffTime = Math.floor(Date.now() / 1000) - retentionDays * 24 * 60 * 60;
-  const beforeCount = spans.length;
-  spans = spans.filter(s => s.startTime >= cutoffTime);
-  const deleted = beforeCount - spans.length;
-  if (deleted > 0) saveSpans();
-  return deleted;
+  let deletedCount = 0;
+  const keysToDelete: string[] = [];
+  for (const key of spansByPartition.keys()) {
+    if (isPartitionExpired(key, retentionDays)) {
+      keysToDelete.push(key);
+    }
+  }
+  for (const key of keysToDelete) {
+    const list = spansByPartition.get(key);
+    if (list) deletedCount += list.length;
+    spansByPartition.delete(key);
+    dirtyPartitions.delete(key);
+    try {
+      const file = getPartitionFile(key);
+      if (fs.existsSync(file)) fs.unlinkSync(file);
+    } catch (e) {}
+    console.log(`[Database] Cleaned up partition: ${key}`);
+  }
+  return deletedCount;
 }

@@ -91,6 +91,7 @@ export function processOTelData(data: OTelRequest): number {
           displayName = `${httpMethod} ${httpUrl}`;
         }
 
+        const httpStatus = statusCode && typeof statusCode === 'number' ? statusCode : undefined;
         const span: Span = {
           traceId: otelSpan.traceId,
           spanId: otelSpan.spanId,
@@ -100,8 +101,9 @@ export function processOTelData(data: OTelRequest): number {
           kind: SPAN_KINDS[otelSpan.kind || 0] || 'internal',
           startTime,
           duration,
-          statusCode: otelSpan.status?.code === 2 ? 2 : (statusCode >= 400 ? 2 : 0),
-          statusMessage: otelSpan.status?.message || (statusCode >= 400 ? `HTTP ${statusCode}` : undefined),
+          statusCode: otelSpan.status?.code === 2 ? 2 : (httpStatus && httpStatus >= 400 ? 2 : 0),
+          httpStatusCode: httpStatus,
+          statusMessage: otelSpan.status?.message || (httpStatus && httpStatus >= 400 ? `HTTP ${httpStatus}` : undefined),
           attributes: { ...resourceAttrs, ...spanAttrs },
           events: otelSpan.events?.map(e => ({
             name: e.name,
@@ -131,11 +133,15 @@ export function processOTelData(data: OTelRequest): number {
 export function processSimpleSpans(spans: Span[]): number {
   if (spans.length === 0) return 0;
   const now = Date.now();
-  const processed = spans.map(s => ({
-    ...s,
-    createdAt: s.createdAt || now,
-    attributes: s.attributes || {},
-  }));
+  const processed = spans.map(s => {
+    const httpStatus = s.httpStatusCode ?? (s.attributes ? s.attributes['http.status_code'] ?? s.attributes['http.response.status_code'] : undefined);
+    return {
+      ...s,
+      httpStatusCode: typeof httpStatus === 'number' ? httpStatus : undefined,
+      createdAt: s.createdAt || now,
+      attributes: s.attributes || {},
+    };
+  });
   insertSpans(processed);
   return processed.length;
 }
